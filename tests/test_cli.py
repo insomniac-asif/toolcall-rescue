@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,13 +24,14 @@ def run_cli(request, monkeypatch, tmp_path):
     # Both launchers must import this checkout, even from outside the source tree.
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-    monkeypatch.setenv("PYTHONIOENCODING", "utf-8:strict")
 
-    def run(*args, content=""):
+    def run(*args, content="", io_encoding="utf-8:strict", stdout=subprocess.PIPE):
+        monkeypatch.setenv("PYTHONIOENCODING", io_encoding)
         return subprocess.run(
             request.param + [str(arg) for arg in args],
             input=content,
-            capture_output=True,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             cwd=tmp_path,
@@ -95,6 +97,55 @@ def test_non_bmp_unicode_produces_json(run_cli, value):
     assert json.loads(result.stdout) == [
         {"name": "emoji", "arguments": {"value": "\U0001f600"}}
     ]
+
+
+@pytest.mark.parametrize(
+    "io_encoding",
+    ["ascii:strict", "ascii:backslashreplace", "cp1252:strict", "cp1252:backslashreplace"],
+)
+def test_unicode_json_with_narrow_stdout_encoding(run_cli, tmp_path, io_encoding):
+    call = {"name": "unicode", "arguments": {"value": "Montr\u00e9al \u0100 \U0001f600"}}
+    source = tmp_path / "unicode.txt"
+    source.write_text(json.dumps(call, ensure_ascii=False), encoding="utf-8")
+    result = run_cli(source, io_encoding=io_encoding)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [call]
+
+
+def test_nested_arguments_produce_json(run_cli):
+    value = "nested"
+    for _ in range(10):
+        value = [value]
+    call = {"name": "nested", "arguments": {"value": value}}
+    result = run_cli(content=json.dumps(call))
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [call]
+
+
+@pytest.mark.parametrize("args", [[], ["--strip"]], ids=["json", "strip"])
+def test_deeply_nested_input_has_sanitized_error(run_cli, args):
+    content = "[" * 2000 + '{"name":"private-input-marker","arguments":{}}' + "]" * 2000
+    result = run_cli(*args, content=content)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "toolcall-rescue: error: input nesting is too deep\n"
+
+
+@pytest.mark.parametrize("args", [[], ["--strip"]], ids=["json", "strip"])
+def test_broken_output_pipe_has_sanitized_error(run_cli, args):
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        result = run_cli(
+            *args,
+            content='private-input-marker <tool_call>{"name":"ping","arguments":{}}</tool_call>',
+            stdout=pipe,
+        )
+    assert result.returncode == 1
+    assert result.stdout is None
+    assert result.stderr == "toolcall-rescue: error: unable to write output\n"
 
 
 @pytest.mark.parametrize(
