@@ -37,9 +37,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--indent",
         type=int,
         default=2,
-        help="JSON indent for rescued calls (default: 2).",
+        help="JSON indent for rescued calls (0-16; default: 2).",
     )
     args = parser.parse_args(argv)
+    if not 0 <= args.indent <= 16:
+        parser.error("argument --indent: must be between 0 and 16")
 
     try:
         if args.file:

@@ -230,6 +230,36 @@ def test_indent_option(run_cli):
     assert result.stdout == '[\n{\n"name": "ping",\n"arguments": {}\n}\n]\n'
 
 
+def test_maximum_indent_option(run_cli):
+    result = run_cli("--indent", "16", content='{"name":"ping","arguments":{}}')
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [{"name": "ping", "arguments": {}}]
+    assert result.stdout.splitlines() == [
+        "[",
+        " " * 16 + "{",
+        " " * 32 + '"name": "ping",',
+        " " * 32 + '"arguments": {}',
+        " " * 16 + "}",
+        "]",
+    ]
+
+
+@pytest.mark.parametrize("indent", ["-1", "17", "9223372036854775808"])
+@pytest.mark.parametrize("args", [[], ["--strip"]], ids=["json", "strip"])
+def test_out_of_range_indent_has_sanitized_error(run_cli, indent, args):
+    result = run_cli(
+        *args, "--indent", indent,
+        content='{"name":"private-input-marker","arguments":{}}',
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.startswith("usage: toolcall-rescue ")
+    assert "toolcall-rescue: error: argument --indent: must be between 0 and 16\n" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert "private-input-marker" not in result.stderr
+
+
 @pytest.mark.parametrize(
     "content, expected",
     [
