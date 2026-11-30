@@ -1,0 +1,174 @@
+"""Offline subprocess tests for the CLI's output and error contract."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ENTRY_POINT = shutil.which("toolcall-rescue")
+COMMANDS = [pytest.param([sys.executable, "-B", "-m", "toolcall_rescue.cli"], id="module")]
+if ENTRY_POINT:
+    COMMANDS.append(pytest.param([ENTRY_POINT], id="entry-point"))
+
+
+@pytest.fixture(params=COMMANDS)
+def run_cli(request, monkeypatch, tmp_path):
+    # Both launchers must import this checkout, even from outside the source tree.
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8:strict")
+
+    def run(*args, content=""):
+        return subprocess.run(
+            request.param + [str(arg) for arg in args],
+            input=content,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            cwd=tmp_path,
+            timeout=10,
+        )
+
+    return run
+
+
+def test_stdin_single_call(run_cli):
+    result = run_cli(
+        content='<tool_call>{"name":"ping","arguments":{}}</tool_call>'
+    )
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [{"name": "ping", "arguments": {}}]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<tool_call>{"name":"first","arguments":{"n":1}}</tool_call>\n'
+        '<tool_call>{"name":"second","arguments":{"n":2}}</tool_call>',
+        '[{"name":"first","arguments":{"n":1}},'
+        '{"name":"second","arguments":{"n":2}}]',
+    ],
+    ids=["hermes", "json-array"],
+)
+def test_stdin_multiple_calls_preserve_order(run_cli, content):
+    result = run_cli(content=content)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [
+        {"name": "first", "arguments": {"n": 1}},
+        {"name": "second", "arguments": {"n": 2}},
+    ]
+
+
+def test_utf8_file_takes_precedence_over_stdin(run_cli, tmp_path):
+    source = tmp_path / "message with spaces.txt"
+    source.write_text(
+        '{"name":"weather","arguments":{"city":"Montr\u00e9al"}}',
+        encoding="utf-8",
+    )
+    result = run_cli(source, content='{"name":"ignored","arguments":{}}')
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [
+        {"name": "weather", "arguments": {"city": "Montr\u00e9al"}}
+    ]
+    assert "Montr\u00e9al" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", " \t\n", "ordinary prose", '{"name":"Bob","age":3}'],
+    ids=["empty", "whitespace", "prose", "non-call-json"],
+)
+def test_no_call_produces_empty_json_array(run_cli, content):
+    result = run_cli(content=content)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert result.stdout == "[]\n"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<tool_call>private-input-marker</tool_call>",
+        '<tool_call>{"name":"ping","arguments":',
+        '{"name":"ping","arguments": }',
+        '```json\n{"name":"ping","arguments":\n```',
+    ],
+    ids=["invalid-hermes", "truncated", "missing-value", "invalid-fenced-json"],
+)
+def test_unrecoverable_content_is_not_an_execution_error(run_cli, content):
+    result = run_cli(content=content)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert result.stdout == "[]\n"
+
+
+def test_recoverable_dirty_json(run_cli):
+    result = run_cli(content="{name: 'add', arguments: {a: 1, b: 2,}}")
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [
+        {"name": "add", "arguments": {"a": 1, "b": 2}}
+    ]
+
+
+def test_indent_option(run_cli):
+    result = run_cli("--indent", "0", content='{"name":"ping","arguments":{}}')
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert result.stdout == '[\n{\n"name": "ping",\n"arguments": {}\n}\n]\n'
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        ('before <tool_call>{"name":"ping","arguments":{}}</tool_call>', "before\n"),
+        ("<tool_call>broken</tool_call>", "<tool_call>broken</tool_call>\n"),
+    ],
+    ids=["rescued", "malformed-preserved"],
+)
+def test_strip_stdin(run_cli, content, expected):
+    result = run_cli("--strip", content=content)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert result.stdout == expected
+
+
+@pytest.mark.parametrize(
+    "args, error",
+    [
+        (["--indent", "invalid"], "argument --indent: invalid int value"),
+        (["--unknown-option"], "unrecognized arguments: --unknown-option"),
+    ],
+    ids=["invalid-indent", "unknown-option"],
+)
+def test_invalid_arguments(run_cli, args, error):
+    result = run_cli(*args, content="private-input-marker")
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.startswith("usage: toolcall-rescue ")
+    assert "toolcall-rescue: error: " + error in result.stderr
+    assert "Traceback" not in result.stderr
+    assert "private-input-marker" not in result.stderr
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "invalid-utf8"])
+def test_unreadable_file_has_sanitized_error(run_cli, tmp_path, kind):
+    source = tmp_path / "private-input-marker.txt"
+    if kind == "directory":
+        source.mkdir()
+    elif kind == "invalid-utf8":
+        source.write_bytes(b"private-input-marker\xff")
+    result = run_cli(source)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "toolcall-rescue: error: unable to read input\n"

@@ -41,11 +41,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.file:
-        with open(args.file, "r", encoding="utf-8") as fh:
-            content = fh.read()
-    else:
-        content = sys.stdin.read()
+    try:
+        if args.file:
+            with open(args.file, "r", encoding="utf-8") as fh:
+                content = fh.read()
+        else:
+            content = sys.stdin.read()
+    except (OSError, UnicodeError):
+        parser.exit(1, f"{parser.prog}: error: unable to read input\n")
 
     if args.strip:
         sys.stdout.write(strip(content))
