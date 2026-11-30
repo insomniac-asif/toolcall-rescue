@@ -56,7 +56,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.write("\n")
     else:
         calls = rescue(content)
-        print(json.dumps(calls, indent=args.indent, ensure_ascii=False))
+        try:
+            output = json.dumps(calls, indent=args.indent, ensure_ascii=False, allow_nan=False)
+            # Join surrogate pairs left by the tolerant parser; reject lone surrogates.
+            output = output.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        except ValueError:
+            parser.exit(1, f"{parser.prog}: error: unable to serialize rescued calls as JSON\n")
+        print(output)
     return 0
 
 

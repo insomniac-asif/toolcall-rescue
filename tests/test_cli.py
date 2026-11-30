@@ -84,6 +84,57 @@ def test_utf8_file_takes_precedence_over_stdin(run_cli, tmp_path):
 
 
 @pytest.mark.parametrize(
+    "value",
+    [r"\ud83d\ude00", "\U0001f600"],
+    ids=["escaped-surrogate-pair", "literal-non-bmp"],
+)
+def test_non_bmp_unicode_produces_json(run_cli, value):
+    result = run_cli(content='{"name":"emoji","arguments":{"value":"' + value + '"}}')
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == [
+        {"name": "emoji", "arguments": {"value": "\U0001f600"}}
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [r"\ud83d", r"\ude00", r"\ude00\ud83d", r"\ud83dx\ude00"],
+    ids=["lone-high", "lone-low", "reversed-pair", "separated-pair"],
+)
+def test_unpaired_surrogate_has_sanitized_error(run_cli, value):
+    result = run_cli(
+        content='{"name":"private-input-marker","arguments":{"value":"' + value + '"}}'
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "toolcall-rescue: error: unable to serialize rescued calls as JSON\n"
+
+
+@pytest.mark.parametrize("value", ["1e999", "-1e999", "[1e999]", '{"nested":-1e999}'])
+def test_non_finite_number_is_not_emitted_as_json(run_cli, value):
+    result = run_cli(
+        content='[{"name":"ping","arguments":{}},'
+        '{"name":"private-input-marker","arguments":{"value":' + value + '}}]'
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "toolcall-rescue: error: unable to serialize rescued calls as JSON\n"
+
+
+@pytest.mark.parametrize("value", ["1e308", "-1e308", "1e-999"])
+def test_finite_number_produces_strict_json(run_cli, value):
+    def reject_constant(constant):
+        pytest.fail("non-standard JSON constant: " + constant)
+
+    content = '{"name":"measure","arguments":{"value":' + value + '}}'
+    result = run_cli(content=content)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout, parse_constant=reject_constant) == [json.loads(content)]
+
+
+@pytest.mark.parametrize(
     "content",
     ["", " \t\n", "ordinary prose", '{"name":"Bob","age":3}'],
     ids=["empty", "whitespace", "prose", "non-call-json"],
