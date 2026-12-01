@@ -48,8 +48,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             with open(args.file, "r", encoding="utf-8") as fh:
                 content = fh.read()
         else:
+            if sys.stdin is None:
+                raise OSError
             content = sys.stdin.read()
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, ValueError):
         parser.exit(1, f"{parser.prog}: error: unable to read input\n")
 
     try:
@@ -71,9 +73,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         # Bypass locale encoding/error handlers, which can corrupt JSON escapes.
-        sys.stdout.buffer.write(output.encode("utf-8"))
-        sys.stdout.buffer.flush()
-    except (OSError, UnicodeError):
+        sink = getattr(sys.stdout, "buffer", None)
+        if sink is None or not sink.writable():
+            raise OSError
+        sink.write(output.encode("utf-8"))
+        sink.flush()
+    except (OSError, UnicodeError, ValueError):
         # Do not retry a failed buffered write during interpreter shutdown.
         sys.stdout = None
         parser.exit(1, f"{parser.prog}: error: unable to write output\n")

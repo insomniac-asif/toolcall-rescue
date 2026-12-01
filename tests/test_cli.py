@@ -25,10 +25,24 @@ def run_cli(request, monkeypatch, tmp_path):
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
 
-    def run(*args, content="", io_encoding="utf-8:strict", stdout=subprocess.PIPE):
+    def run(*args, content="", io_encoding="utf-8:strict", stdout=subprocess.PIPE,
+            closed_fd=None):
         monkeypatch.setenv("PYTHONIOENCODING", io_encoding)
+        command = request.param + [str(arg) for arg in args]
+        if closed_fd is not None:
+            # Start the actual launcher with the descriptor already unavailable.
+            # spawnv preserves the child's exit code on Windows as well as POSIX.
+            bootstrap = (
+                "import os, subprocess, sys\n"
+                "command = sys.argv[2:]\n"
+                "os.close(int(sys.argv[1]))\n"
+                "if os.name == 'nt':\n"
+                "    command = [subprocess.list2cmdline([arg]) for arg in command]\n"
+                "raise SystemExit(os.spawnv(os.P_WAIT, sys.argv[2], command))\n"
+            )
+            command = [sys.executable, "-B", "-c", bootstrap, str(closed_fd)] + command
         return subprocess.run(
-            request.param + [str(arg) for arg in args],
+            command,
             input=content,
             stdout=stdout,
             stderr=subprocess.PIPE,
@@ -146,6 +160,44 @@ def test_broken_output_pipe_has_sanitized_error(run_cli, args):
     assert result.returncode == 1
     assert result.stdout is None
     assert result.stderr == "toolcall-rescue: error: unable to write output\n"
+
+
+@pytest.mark.parametrize("args", [[], ["--strip"]], ids=["json", "strip"])
+@pytest.mark.parametrize(
+    "fd, error",
+    [(0, "unable to read input"), (1, "unable to write output")],
+    ids=["stdin", "stdout"],
+)
+def test_absent_standard_stream_has_sanitized_error(run_cli, args, fd, error):
+    result = run_cli(
+        *args,
+        content='private-input-marker <tool_call>{"name":"ping","arguments":{}}</tool_call>',
+        closed_fd=fd,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "toolcall-rescue: error: " + error + "\n"
+
+
+@pytest.mark.parametrize("args", [[], ["--strip"]], ids=["json", "strip"])
+@pytest.mark.parametrize(
+    "stream, error",
+    [("stdin", "unable to read input"), ("stdout", "unable to write output")],
+)
+def test_closed_standard_stream_has_sanitized_error(
+    run_cli, monkeypatch, tmp_path, args, stream, error
+):
+    # Close the Python stream after interpreter startup in either real launcher.
+    startup = tmp_path / "sitecustomize.py"
+    startup.write_text("import sys\nsys." + stream + ".close()\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), str(ROOT)]))
+    result = run_cli(
+        *args,
+        content='private-input-marker <tool_call>{"name":"ping","arguments":{}}</tool_call>',
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "toolcall-rescue: error: " + error + "\n"
 
 
 @pytest.mark.parametrize(
