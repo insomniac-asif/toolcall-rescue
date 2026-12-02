@@ -170,10 +170,28 @@ class _Parser:
                     if len(hexs) < 4:
                         raise self._err("bad \\u escape")
                     try:
-                        buf.append(chr(int(hexs, 16)))
+                        codepoint = int(hexs, 16)
                     except ValueError as exc:
                         raise self._err("bad \\u escape") from exc
                     self.i += 5
+                    if 0xD800 <= codepoint <= 0xDBFF and self.s.startswith(
+                        "\\u", self.i
+                    ):
+                        low_hexs = self.s[self.i + 2 : self.i + 6]
+                        if len(low_hexs) == 4:
+                            try:
+                                low = int(low_hexs, 16)
+                            except ValueError:
+                                low = None
+                            if low is not None and 0xDC00 <= low <= 0xDFFF:
+                                codepoint = (
+                                    0x10000
+                                    + ((codepoint - 0xD800) << 10)
+                                    + low
+                                    - 0xDC00
+                                )
+                                self.i += 6
+                    buf.append(chr(codepoint))
                 else:
                     # Unknown escape: keep the character literally.
                     buf.append(e)
