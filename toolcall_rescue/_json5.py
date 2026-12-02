@@ -12,6 +12,7 @@ handles the leniencies that show up in real LLM tool-call output.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -196,10 +197,14 @@ class _Parser:
         text = s[start : self.i]
         try:
             if any(ch in text for ch in ".eE"):
-                return float(text)
-            return int(text)
+                value = float(text)
+            else:
+                return int(text)
         except ValueError as exc:
             raise self._err(f"invalid number {text!r}") from exc
+        if not math.isfinite(value):
+            raise self._err(f"nonfinite number {text!r}")
+        return value
 
     def _keyword(self):
         s = self.s
