@@ -353,13 +353,10 @@ def strip(content: str) -> str:
     name, _calls, spans = _detect(content)
     if not spans:
         return content
+    out = _remove_spans(content, spans)
     if name == "invoke":
-        # DSML markup may contain fullwidth chars; normalize first (1:1, so span
-        # indices still align) then sweep up any leftover wrapper/marker tokens.
-        work = normalize_fullwidth(content)
-        out = _remove_spans(work, spans)
-        out = _TOOLCALLS_WRAP.sub("", out)
-        out = _STRAY_DSML.sub("", out)
-    else:
-        out = _remove_spans(content, spans)
+        # Locate leftover markup in a normalized view, preserving original prose.
+        for pattern in (_TOOLCALLS_WRAP, _STRAY_DSML):
+            norm = normalize_fullwidth(out)
+            out = _remove_spans(out, [m.span() for m in pattern.finditer(norm)])
     return _tidy(out)
