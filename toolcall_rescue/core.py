@@ -20,6 +20,8 @@ __all__ = ["rescue", "rescue_first", "strip", "normalize_fullwidth"]
 
 Call = Dict[str, Any]
 Span = Tuple[int, int]
+# A JSON array can contribute several calls from one source span.
+ParsedSpan = Tuple[Span, List[Call]]
 
 # --------------------------------------------------------------------------- #
 # Fullwidth normalization
@@ -165,7 +167,7 @@ def _iter_json_spans(text: str):
 
 
 # --------------------------------------------------------------------------- #
-# Individual dialect parsers. Each returns (calls, spans-in-`text`).
+# Individual dialect parsers. Each returns (span-in-`text`, calls) groups.
 # --------------------------------------------------------------------------- #
 
 # Dialect 4: XML / DSML invoke blocks (fullwidth already normalized upstream).
@@ -194,10 +196,9 @@ def _coerce_param(value: str) -> Any:
     return s
 
 
-def _parse_invoke(text: str) -> Tuple[List[Call], List[Span]]:
+def _parse_invoke(text: str) -> List[ParsedSpan]:
     opens = list(_INVOKE_OPEN.finditer(text))
-    calls: List[Call] = []
-    spans: List[Span] = []
+    groups: List[ParsedSpan] = []
     for idx, m in enumerate(opens):
         name = m.group(1)
         block_start = m.end()
@@ -208,18 +209,17 @@ def _parse_invoke(text: str) -> Tuple[List[Call], List[Span]]:
         args: Dict[str, Any] = {}
         for pm in _PARAM.finditer(block):
             args[pm.group(1)] = _coerce_param(pm.group(2))
-        calls.append({"name": name, "arguments": args})
-        spans.append((m.start(), close.end() if close else block_end))
-    return calls, spans
+        span = (m.start(), close.end() if close else block_end)
+        groups.append((span, [{"name": name, "arguments": args}]))
+    return groups
 
 
 # Dialect 5: Hermes-style <tool_call>{...}</tool_call>.
 _HERMES = re.compile(r"<\s*tool_call\s*>(.*?)<\s*/\s*tool_call\s*>", re.DOTALL)
 
 
-def _parse_hermes(text: str) -> Tuple[List[Call], List[Span]]:
-    calls: List[Call] = []
-    spans: List[Span] = []
+def _parse_hermes(text: str) -> List[ParsedSpan]:
+    groups: List[ParsedSpan] = []
     for m in _HERMES.finditer(text):
         inner = m.group(1).strip()
         try:
@@ -228,15 +228,13 @@ def _parse_hermes(text: str) -> Tuple[List[Call], List[Span]]:
             continue
         got = _extract_calls(value, strict=False)
         if got:
-            calls.extend(got)
-            spans.append((m.start(), m.end()))
-    return calls, spans
+            groups.append(((m.start(), m.end()), got))
+    return groups
 
 
 # Dialects 1 & 3: bare (possibly dirty) JSON tool calls embedded in text.
-def _parse_jsonscan(text: str) -> Tuple[List[Call], List[Span]]:
-    calls: List[Call] = []
-    spans: List[Span] = []
+def _parse_jsonscan(text: str) -> List[ParsedSpan]:
+    groups: List[ParsedSpan] = []
     for start, end in _iter_json_spans(text):
         segment = text[start:end]
         try:
@@ -245,39 +243,29 @@ def _parse_jsonscan(text: str) -> Tuple[List[Call], List[Span]]:
             continue
         got = _extract_calls(value, strict=True)
         if got:
-            calls.extend(got)
-            spans.append((start, end))
-    return calls, spans
+            groups.append(((start, end), got))
+    return groups
 
 
 # Dialect 2: fenced ```json ... ``` blocks (may wrap any of the above).
 _FENCE = re.compile(r"```[^\n`]*\n?(.*?)```", re.DOTALL)
 
 
-def _extract_any(text: str) -> List[Call]:
-    for parser in (_parse_invoke, _parse_hermes, _parse_jsonscan):
-        got, _ = parser(text)
-        if got:
-            return got
-    return []
-
-
-def _parse_fenced(text: str) -> Tuple[List[Call], List[Span]]:
-    calls: List[Call] = []
-    spans: List[Span] = []
+def _parse_fenced(text: str) -> List[ParsedSpan]:
+    groups: List[ParsedSpan] = []
     for m in _FENCE.finditer(text):
-        got = _extract_any(m.group(1))
+        got = _detect(m.group(1), include_fenced=False)[1]
         if got:
-            calls.extend(got)
-            spans.append((m.start(), m.end()))
-    return calls, spans
+            groups.append(((m.start(), m.end()), got))
+    return groups
 
 
 # --------------------------------------------------------------------------- #
-# Detection: try parsers in ranked order, first non-empty wins.
+# Detection: merge nonoverlapping call spans in textual order.
 # --------------------------------------------------------------------------- #
-# Delimiter-scoped dialects (fenced / XML / Hermes) are tried before bare JSON
-# so that `strip` removes the whole wrapper, not just the JSON inside it.
+# Outer wrappers take precedence over their contents so `strip` removes the
+# whole wrapper and `rescue` does not return the same call twice. Parser order
+# breaks ties between identical spans.
 _PARSERS = (
     ("fenced", _parse_fenced),
     ("invoke", _parse_invoke),
@@ -286,13 +274,27 @@ _PARSERS = (
 )
 
 
-def _detect(content: str) -> Tuple[str, List[Call], List[Span]]:
+def _detect(
+    content: str, *, include_fenced: bool = True
+) -> Tuple[List[str], List[Call], List[Span]]:
     norm = normalize_fullwidth(content)
-    for name, parser in _PARSERS:
-        calls, spans = parser(norm)
-        if calls:
-            return name, calls, spans
-    return "", [], []
+    candidates: List[Tuple[Span, str, List[Call]]] = []
+    parsers = _PARSERS if include_fenced else _PARSERS[1:]
+    for name, parser in parsers:
+        for span, calls in parser(norm):
+            candidates.append((span, name, calls))
+    candidates.sort(key=lambda item: (item[0][0], -item[0][1]))
+
+    names: List[str] = []
+    calls: List[Call] = []
+    spans: List[Span] = []
+    for (start, end), name, group in candidates:
+        if spans and start < spans[-1][1]:
+            continue
+        names.append(name)
+        calls.extend(group)
+        spans.append((start, end))
+    return names, calls, spans
 
 
 def _remove_spans(text: str, spans: List[Span]) -> str:
@@ -320,7 +322,7 @@ def rescue(content: str) -> List[Call]:
     """Recover tool calls that leaked into ``content``.
 
     Returns a list of ``{"name": str, "arguments": dict}`` dicts, or ``[]`` when
-    no tool call can be found. Dialects handled, tried in ranked order:
+    no tool call can be found. Dialects handled, including mixtures:
 
     1. Already-valid OpenAI ``tool_calls`` / function JSON embedded in text.
     2. Fenced code blocks (```` ```json ... ``` ````) wrapping a call.
@@ -350,10 +352,10 @@ def strip(content: str) -> str:
     """
     if not content:
         return content
-    name, _calls, spans = _detect(content)
+    names, _calls, spans = _detect(content)
     if not spans:
         return content
-    if name == "invoke":
+    if "invoke" in names:
         # DSML markup may contain fullwidth chars; normalize first (1:1, so span
         # indices still align) then sweep up any leftover wrapper/marker tokens.
         work = normalize_fullwidth(content)
