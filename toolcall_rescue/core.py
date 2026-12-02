@@ -166,6 +166,30 @@ def _iter_json_spans(text: str):
         i += 1
 
 
+def _iter_json_values(text: str):
+    """Yield balanced JSON regions that the tolerant reader accepts."""
+    for start, end in _iter_json_spans(text):
+        try:
+            value = _json5.loads(text[start:end])
+        except _json5.JSON5Error:
+            continue
+        yield (start, end), value
+
+
+def _mask_json(text: str) -> str:
+    """Hide JSON from markup matching while preserving offsets and newlines."""
+    parts: List[str] = []
+    last = 0
+    for (start, end), _ in _iter_json_values(text):
+        parts.append(text[last:start])
+        # Preserve offsets and newlines while hiding quoted opening/closing
+        # delimiters from the markup regex. Read payloads from `text` instead.
+        parts.append(re.sub(r"[^\n]", " ", text[start:end]))
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 # --------------------------------------------------------------------------- #
 # Individual dialect parsers. Each returns (span-in-`text`, calls) groups.
 # --------------------------------------------------------------------------- #
@@ -197,18 +221,19 @@ def _coerce_param(value: str) -> Any:
 
 
 def _parse_invoke(text: str) -> List[ParsedSpan]:
-    opens = list(_INVOKE_OPEN.finditer(text))
+    masked = _mask_json(text)
+    opens = list(_INVOKE_OPEN.finditer(masked))
     groups: List[ParsedSpan] = []
     for idx, m in enumerate(opens):
-        name = m.group(1)
+        name = text[m.start(1):m.end(1)]
         block_start = m.end()
         next_start = opens[idx + 1].start() if idx + 1 < len(opens) else len(text)
-        close = _INVOKE_CLOSE.search(text, block_start, next_start)
+        close = _INVOKE_CLOSE.search(masked, block_start, next_start)
         block_end = close.start() if close else next_start
-        block = text[block_start:block_end]
         args: Dict[str, Any] = {}
-        for pm in _PARAM.finditer(block):
-            args[pm.group(1)] = _coerce_param(pm.group(2))
+        for pm in _PARAM.finditer(masked, block_start, block_end):
+            key = text[pm.start(1):pm.end(1)]
+            args[key] = _coerce_param(text[pm.start(2):pm.end(2)])
         span = (m.start(), close.end() if close else block_end)
         groups.append((span, [{"name": name, "arguments": args}]))
     return groups
@@ -220,8 +245,8 @@ _HERMES = re.compile(r"<\s*tool_call\s*>(.*?)<\s*/\s*tool_call\s*>", re.DOTALL)
 
 def _parse_hermes(text: str) -> List[ParsedSpan]:
     groups: List[ParsedSpan] = []
-    for m in _HERMES.finditer(text):
-        inner = m.group(1).strip()
+    for m in _HERMES.finditer(_mask_json(text)):
+        inner = text[m.start(1):m.end(1)].strip()
         try:
             value = _json5.loads(inner)
         except _json5.JSON5Error:
@@ -235,16 +260,39 @@ def _parse_hermes(text: str) -> List[ParsedSpan]:
 # Dialects 1 & 3: bare (possibly dirty) JSON tool calls embedded in text.
 def _parse_jsonscan(text: str) -> List[ParsedSpan]:
     groups: List[ParsedSpan] = []
-    for start, end in _iter_json_spans(text):
-        segment = text[start:end]
-        try:
-            value = _json5.loads(segment)
-        except _json5.JSON5Error:
-            continue
+    for span, value in _iter_json_values(text):
         got = _extract_calls(value, strict=True)
         if got:
-            groups.append(((start, end), got))
+            groups.append((span, got))
     return groups
+
+
+_UNFENCED_PARSERS = (
+    ("invoke", _parse_invoke),
+    ("hermes", _parse_hermes),
+    ("json", _parse_jsonscan),
+)
+
+
+def _merge_candidates(
+    candidates: List[Tuple[Span, str, List[Call]]]
+) -> Tuple[List[str], List[Call], List[Span]]:
+    """Prefer the earliest span, then its outermost wrapper, at each position.
+
+    Stable sorting preserves parser order for identical spans. Once a span is
+    accepted, any overlapping candidate is suppressed; adjacent spans survive.
+    """
+    candidates.sort(key=lambda item: (item[0][0], -item[0][1]))
+    names: List[str] = []
+    calls: List[Call] = []
+    spans: List[Span] = []
+    for (start, end), name, group in candidates:
+        if spans and start < spans[-1][1]:
+            continue
+        names.append(name)
+        calls.extend(group)
+        spans.append((start, end))
+    return names, calls, spans
 
 
 # Dialect 2: fenced ```json ... ``` blocks (may wrap any of the above).
@@ -253,8 +301,15 @@ _FENCE = re.compile(r"```[^\n`]*\n?(.*?)```", re.DOTALL)
 
 def _parse_fenced(text: str) -> List[ParsedSpan]:
     groups: List[ParsedSpan] = []
-    for m in _FENCE.finditer(text):
-        got = _detect(m.group(1), include_fenced=False)[1]
+    for m in _FENCE.finditer(_mask_json(text)):
+        # Only leaf parsers inspect the body; detection never recurses through
+        # fences. Body-relative spans are replaced by the whole fence's span.
+        candidates = [
+            (span, name, calls)
+            for name, parser in _UNFENCED_PARSERS
+            for span, calls in parser(text[m.start(1):m.end(1)])
+        ]
+        got = _merge_candidates(candidates)[1]
         if got:
             groups.append(((m.start(), m.end()), got))
     return groups
@@ -268,33 +323,16 @@ def _parse_fenced(text: str) -> List[ParsedSpan]:
 # breaks ties between identical spans.
 _PARSERS = (
     ("fenced", _parse_fenced),
-    ("invoke", _parse_invoke),
-    ("hermes", _parse_hermes),
-    ("json", _parse_jsonscan),
-)
+) + _UNFENCED_PARSERS
 
 
-def _detect(
-    content: str, *, include_fenced: bool = True
-) -> Tuple[List[str], List[Call], List[Span]]:
+def _detect(content: str) -> Tuple[List[str], List[Call], List[Span]]:
     norm = normalize_fullwidth(content)
     candidates: List[Tuple[Span, str, List[Call]]] = []
-    parsers = _PARSERS if include_fenced else _PARSERS[1:]
-    for name, parser in parsers:
+    for name, parser in _PARSERS:
         for span, calls in parser(norm):
             candidates.append((span, name, calls))
-    candidates.sort(key=lambda item: (item[0][0], -item[0][1]))
-
-    names: List[str] = []
-    calls: List[Call] = []
-    spans: List[Span] = []
-    for (start, end), name, group in candidates:
-        if spans and start < spans[-1][1]:
-            continue
-        names.append(name)
-        calls.extend(group)
-        spans.append((start, end))
-    return names, calls, spans
+    return _merge_candidates(candidates)
 
 
 def _remove_spans(text: str, spans: List[Span]) -> str:
@@ -355,13 +393,12 @@ def strip(content: str) -> str:
     names, _calls, spans = _detect(content)
     if not spans:
         return content
+    out = _remove_spans(content, spans)
     if "invoke" in names:
-        # DSML markup may contain fullwidth chars; normalize first (1:1, so span
-        # indices still align) then sweep up any leftover wrapper/marker tokens.
-        work = normalize_fullwidth(content)
-        out = _remove_spans(work, spans)
-        out = _TOOLCALLS_WRAP.sub("", out)
-        out = _STRAY_DSML.sub("", out)
-    else:
-        out = _remove_spans(content, spans)
+        # Match on normalized text, but remove from the original so unrelated
+        # fullwidth prose and JSON strings keep their original characters.
+        masked = _mask_json(normalize_fullwidth(out))
+        cleanup = [m.span() for pattern in (_TOOLCALLS_WRAP, _STRAY_DSML)
+                   for m in pattern.finditer(masked)]
+        out = _remove_spans(out, cleanup)
     return _tidy(out)
