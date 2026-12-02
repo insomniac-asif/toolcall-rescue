@@ -105,6 +105,9 @@ def _extract_calls(value: Any, strict: bool) -> Optional[List[Call]]:
 # Bracket / JSON span scanning in free text
 # --------------------------------------------------------------------------- #
 _OPEN_TO_CLOSE = {"{": "}", "[": "]"}
+_JSON_TRAILING_COMMENTS = re.compile(
+    r"(?:[ \t\n\r\f\v]*(?://[^\n]*|/\*.*?\*/))*", re.DOTALL
+)
 
 
 def _match_bracket(text: str, start: int) -> Optional[int]:
@@ -161,7 +164,9 @@ def _iter_json_spans(text: str):
             end = _match_bracket(text, i)
             if end is not None:
                 yield (i, end)
-                i = end
+                # Comment contents cannot introduce another JSON value. Keep
+                # the yielded span unchanged so bare-call stripping is stable.
+                i = _JSON_TRAILING_COMMENTS.match(text, end).end()
                 continue
         i += 1
 
@@ -181,6 +186,8 @@ def _mask_json(text: str) -> str:
     parts: List[str] = []
     last = 0
     for (start, end), _ in _iter_json_values(text):
+        # Trailing JSON5 comments may contain wrapper delimiters too.
+        end = _JSON_TRAILING_COMMENTS.match(text, end).end()
         parts.append(text[last:start])
         # Preserve offsets and newlines while hiding quoted opening/closing
         # delimiters from the markup regex. Read payloads from `text` instead.

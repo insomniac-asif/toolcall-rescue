@@ -26,6 +26,33 @@ def test_hermes_followed_by_bare_json(operation, expected):
     assert operation(content) == expected
 
 
+@pytest.mark.parametrize(
+    "comment",
+    [
+        '// </tool_call> {"name":"comment_only","arguments":{}}\n',
+        '/* </tool_call> {"name":"comment_only","arguments":{}} */\n',
+    ],
+    ids=["line-comment", "block-comment"],
+)
+@pytest.mark.parametrize(
+    "operation, expected",
+    [
+        (rescue, [
+            {"name": "first", "arguments": {}},
+            {"name": "second", "arguments": {}},
+        ]),
+        (strip, ""),
+    ],
+    ids=["rescue-ordered-calls", "strip-removes-both"],
+)
+def test_hermes_trailing_comment_cannot_close_wrapper(comment, operation, expected):
+    content = (
+        '<tool_call>{"name":"first","arguments":{}} ' + comment
+        + '</tool_call>\n{"name":"second","arguments":{}}'
+    )
+    assert operation(content) == expected
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_all_dialects_follow_textual_order(reverse):
     blocks = [
