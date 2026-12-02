@@ -171,10 +171,16 @@ def _iter_json_spans(text: str):
 # Dialect 4: XML / DSML invoke blocks (fullwidth already normalized upstream).
 # `_LT` matches a `<` optionally followed by a DeepSeek `|DSML|` marker.
 _LT = r"<\s*(?:\|+\s*DSML\s*\|+\s*)?"
-_INVOKE_OPEN = re.compile(_LT + r'invoke\s+name="([^"]+)"[^>]*?>')
+_INVOKE_OPEN = re.compile(
+    _LT
+    + r'''invoke\s+name=(?P<invoke_quote>["'])(?P<invoke_name>[^>]+?)(?P=invoke_quote)[^>]*?>'''
+)
 _INVOKE_CLOSE = re.compile(_LT + r"/?\s*invoke\s*>")
 _PARAM = re.compile(
-    _LT + r'parameter\s+name="([^"]+)"[^>]*?>(.*?)' + _LT + r"/?\s*parameter\s*>",
+    _LT
+    + r'''parameter\s+name=(?P<parameter_quote>["'])(?P<parameter_name>[^>]+?)(?P=parameter_quote)[^>]*?>(?P<parameter_value>.*?)'''
+    + _LT
+    + r"/?\s*parameter\s*>",
     re.DOTALL,
 )
 _TOOLCALLS_WRAP = re.compile(_LT + r"/?\s*tool_calls\s*>", re.IGNORECASE)
@@ -199,7 +205,7 @@ def _parse_invoke(text: str) -> Tuple[List[Call], List[Span]]:
     calls: List[Call] = []
     spans: List[Span] = []
     for idx, m in enumerate(opens):
-        name = m.group(1)
+        name = m.group("invoke_name")
         block_start = m.end()
         next_start = opens[idx + 1].start() if idx + 1 < len(opens) else len(text)
         close = _INVOKE_CLOSE.search(text, block_start, next_start)
@@ -207,7 +213,9 @@ def _parse_invoke(text: str) -> Tuple[List[Call], List[Span]]:
         block = text[block_start:block_end]
         args: Dict[str, Any] = {}
         for pm in _PARAM.finditer(block):
-            args[pm.group(1)] = _coerce_param(pm.group(2))
+            args[pm.group("parameter_name")] = _coerce_param(
+                pm.group("parameter_value")
+            )
         calls.append({"name": name, "arguments": args})
         spans.append((m.start(), close.end() if close else block_end))
     return calls, spans
